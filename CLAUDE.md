@@ -123,7 +123,12 @@ sobram: `buscar_produtos`, `listar_cupons`, `relatorio_vendas` e `meu_acesso`.
   `customers/batch` em lotes de 100). A API não devolve o nome do grupo: o mapa número -> nome fica na tabela
   `grupos_clientes` do D1 (criada sozinha), mantida pelo admin com `nomear_grupos` (IDs em wp-admin > B2BKing > Groups).
 - Ferramentas: `grupos_clientes` (editor; quantos clientes em cada grupo), `nomear_grupos` (admin), `buscar_clientes`
-  (editor, exige `motivo`; dados pessoais, páginas de 250) e `virada_grupos` (editor; virada de ano em lote).
+  (editor, exige `motivo`; dados pessoais, páginas de 250), `virada_grupos` (editor; virada de ano em lote) e
+  `mover_clientes` (editor; move clientes específicos pelo ID, até 200 por chamada, destino nomeado ou "sem grupo").
+- `mover_clientes` segue o mesmo padrão: simulação com plano por cliente (grupo atual -> novo), IDs inexistentes em
+  `nao_encontrados` e quem já está no destino em `sem_mudanca`, `codigo_confirmacao`, gravação em lotes de 100 e
+  releitura. "sem grupo" grava `b2bking_customergroup = no` e `b2bking_b2buser = no`. A gravação e a releitura são as
+  mesmas da virada (`gravarGrupos`).
 - `virada_grupos` segue o padrão dos preços: simulação, `codigo_confirmacao` (hash do plano), aplicação e releitura
   para conferir. O plano é montado a partir da foto atual, então cada cliente muda uma única vez (7º -> 8º e 8º -> 9º
   no mesmo pedido não empurra ninguém duas vezes). Destino precisa estar nomeado. O log guarda antes/depois por ID,
@@ -269,6 +274,8 @@ Variables and Secrets). Nunca pedir que ele cole valores de segredo no chat nem 
   `relatorio_vendas` ganha `excluir_categoria`. Testada com `test-offline.mjs` (91) e `test-midia.mjs` (57).
 - Acessos de cliente em 18/11/2026: Josemar Leite (`didatica`, `gdv`) e Fernando (`didatica`, `sh`, `gdv`), ambos
   leitor na área `lojas`. Fernando pode usar pelo ChatGPT (modo desenvolvedor, URL com `/mcp`, sem autenticação).
+- Versão 1.11.0 (28/11/2026): `mover_clientes` (mover clientes do B2BKing pelo ID, com simulação e confirmação).
+  Testada com `test-offline.mjs` (102 verificações, 11 novas) e `test-midia.mjs` (57).
 - Pendente: liberar a área `sumare` para quem precisa (`gerenciar_acessos`, acao `alterar`, informando todas as
   áreas da pessoa, porque a lista é substituída).
 

@@ -44,7 +44,7 @@ async function call(method, params) {
 async function tool(name, args) { const r = await call("tools/call", { name, arguments: args }); let d; try { d = JSON.parse(r.content[0].text); } catch { d = r.content[0].text; } return { erro: !!r.isError, d }; }
 
 const ini = await call("initialize", { protocolVersion: "2025-06-18" });
-ok(ini.serverInfo.version === "1.10.0", "versão 1.10.0");
+ok(ini.serverInfo.version === "1.11.0", "versão 1.11.0");
 ok(ini.instructions.includes("Nunca use outro caminho") && ini.instructions.includes("26/10/2025"), "instruções novas (rota única e aviso do plugin)");
 const tl = await call("tools/list", {});
 const desc = (nm) => tl.tools.find((t) => t.name === nm).description;
@@ -386,3 +386,30 @@ rv = await toolArea("lojas", ADMIN, "relatorio_vendas", { loja: "sh", data_inici
 ok(!rv.erro && rv.d.filtros.excluir_categoria === "Material Didático" && rv.d.resumo.itens === 0, `ano letivo sh: resto da loja no ano civil sem contar Material Didático (${rv.erro ? rv.d : rv.d.resumo.itens + " itens"})`);
 rv = await toolArea("lojas", ADMIN, "relatorio_vendas", { loja: "sh", data_inicio: "2026-01-01", data_fim: "2026-12-31" });
 ok(!rv.erro && rv.d.resumo.itens === 1, "ano letivo sh: sem excluir, o mesmo pedido de Material Didático aparece");
+
+// ---------------------------------------------------------------- mover clientes pelo ID (B2BKing)
+s = await rpcArea("lojas", EDL, "tools/list", {});
+ok(s.json.result.tools.some((x) => x.name === "mover_clientes"), "mover: editor vê mover_clientes");
+s = await rpcArea("lojas", LEIL, "tools/list", {});
+ok(!s.json.result.tools.some((x) => x.name === "mover_clientes"), "mover: leitor não vê mover_clientes");
+const movs = [{ cliente_id: 1, para: "3ª Série EM" }, { cliente_id: 231, para: "9º Ano EF" }, { cliente_id: 201, para: "3ª Série EM" }, { cliente_id: 9999, para: "8º Ano EF" }];
+let mv = await cl("mover_clientes", { loja: "gdv", movimentos: movs, motivo: "corrigir turmas" }, EDL);
+ok(!mv.erro && mv.d.simulacao && mv.d.total_alterar === 2 && mv.d.plano.map((p) => `${p.id}:${p.de}>${p.para}`).join() === "1:8º Ano EF>3ª Série EM,231:sem grupo>9º Ano EF" && mv.d.sem_mudanca[0].id === 201 && mv.d.nao_encontrados.join() === "9999" && /^[0-9a-f]{8}$/.test(mv.d.codigo_confirmacao), `mover: simulação com plano, sem mudança e não encontrados (${mv.erro ? mv.d : JSON.stringify(mv.d.plano)})`);
+ok(grupoDe(1) === "102" && grupoDe(231) === undefined, "mover: simulação não grava nada");
+g = await cl("mover_clientes", { loja: "gdv", movimentos: [{ cliente_id: 1, para: "9º Ano EF" }, { cliente_id: 1, para: "8º Ano EF" }], motivo: "x" }, EDL);
+ok(g.erro && g.d.includes("duas vezes"), "mover: cliente repetido é recusado");
+g = await cl("mover_clientes", { loja: "gdv", movimentos: [{ cliente_id: 1, para: "999" }], motivo: "x" }, EDL);
+ok(g.erro && g.d.includes("não está nomeado"), "mover: destino sem nome é recusado");
+g = await cl("mover_clientes", { loja: "gdv", movimentos: movs, aplicar: true, codigo_confirmacao: "00000000", motivo: "corrigir turmas" }, EDL);
+ok(g.erro && g.d.includes("não confere"), "mover: código errado não aplica");
+mv = await cl("mover_clientes", { loja: "gdv", movimentos: movs, aplicar: true, codigo_confirmacao: mv.d.codigo_confirmacao, motivo: "corrigir turmas" }, EDL);
+const b2bDe = (id) => clientesLoja.find((x) => x.id === id).meta_data.find((m) => m.key === "b2bking_b2buser")?.value;
+ok(!mv.erro && mv.d.movidos === 2 && mv.d.falhas.length === 0 && grupoDe(1) === "103" && grupoDe(231) === "104" && b2bDe(231) === "yes" && mv.d.nao_encontrados.join() === "9999", `mover: aplica, relê e confere (${mv.erro ? mv.d : mv.d.movidos})`);
+mv = await cl("mover_clientes", { loja: "gdv", movimentos: [{ cliente_id: 2, para: "sem grupo" }], motivo: "aluno saiu da escola" }, EDL);
+mv = await cl("mover_clientes", { loja: "gdv", movimentos: [{ cliente_id: 2, para: "sem grupo" }], aplicar: true, codigo_confirmacao: mv.d.codigo_confirmacao, motivo: "aluno saiu da escola" }, EDL);
+ok(!mv.erro && mv.d.movidos === 1 && grupoDe(2) === "no" && b2bDe(2) === "no", "mover: 'sem grupo' tira o cliente do grupo");
+const lgm = await toolArea("lojas", ADMIN, "consultar_log", { ferramenta: "mover_clientes" });
+const regMv = lgm.d.registros.find((x) => x.resultado === "ok" && x.motivo === "corrigir turmas");
+ok(regMv && regMv.usuario === "Editor Lojas" && regMv.antes.includes('"1":"102"') && regMv.depois.includes('"231":"104"') && !JSON.stringify(lgm.d).includes("@exemplo.com"), "mover: log com quem, motivo e antes/depois por ID, sem e-mails");
+const iniEd = (await rpcArea("lojas", EDL, "initialize", { protocolVersion: "2025-06-18" })).json.result.instructions;
+ok(iniEd.includes("mover_clientes"), "mover: regra nas instruções do editor");

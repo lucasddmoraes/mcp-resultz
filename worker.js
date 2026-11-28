@@ -25,7 +25,7 @@
 
 import { criarAreaMidia } from "./midia.js";
 
-const VERSAO = "1.10.0";
+const VERSAO = "1.11.0";
 const PROTOCOLOS = ["2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05"];
 const PAPEIS = { leitor: 1, editor: 2, admin: 3 };
 const ALFA62 = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789";
@@ -1309,6 +1309,44 @@ function resolverGrupo(ref, nomes) {
 
 const nomeGrupo = (id, nomes) => (id ? nomes[id] || `#${id}` : "sem grupo");
 
+// Lê clientes pelos IDs (lotes de 100) e devolve { id: resumo }.
+async function clientesPorId(env, loja, ids) {
+  const saida = {};
+  for (let i = 0; i < ids.length; i += 100) {
+    const { dados } = await woo(env, loja, "GET", "customers", {
+      query: { include: ids.slice(i, i + 100), per_page: 100, role: "all", _fields: "id,first_name,last_name,email,meta_data" },
+    });
+    for (const x of dados.map(resumoCliente)) saida[x.id] = x;
+  }
+  return saida;
+}
+
+// Grava o grupo de cada item do plano ({ id, para }) em lotes de 100 e relê para conferir. para = null tira do grupo.
+async function gravarGrupos(env, loja, plano) {
+  let erro = null;
+  const recusados = [];
+  for (let i = 0; i < plano.length && !erro; i += 100) {
+    const fatia = plano.slice(i, i + 100);
+    try {
+      const { dados } = await woo(env, loja, "POST", "customers/batch", {
+        corpo: {
+          update: fatia.map((p) => ({
+            id: p.id,
+            meta_data: [{ key: META_GRUPO, value: p.para ?? "no" }, { key: META_B2B, value: p.para ? "yes" : "no" }],
+          })),
+        },
+      });
+      for (const x of dados.update || []) if (x.error) recusados.push({ id: x.id, erro: x.error.message });
+    } catch (e) {
+      erro = e.message;
+    }
+  }
+  const lidos = await clientesPorId(env, loja, plano.map((p) => p.id));
+  const depois = Object.fromEntries(plano.map((p) => [p.id, lidos[p.id]?.grupo ?? null]));
+  const falhas = plano.filter((p) => depois[p.id] !== (p.para ?? null));
+  return { erro, recusados, depois, falhas };
+}
+
 const FERRAMENTAS_CLIENTES = [
   {
     nome: "grupos_clientes",
@@ -1525,32 +1563,11 @@ const FERRAMENTAS_CLIENTES = [
         falha("Os grupos mudaram desde a simulação ou o código não confere. Rode a simulação de novo e confirme com o usuário.");
       }
 
-      let erroLote = null;
-      const recusados = [];
-      for (let i = 0; i < plano.length && !erroLote; i += 100) {
-        const fatia = plano.slice(i, i + 100);
-        try {
-          const { dados } = await woo(c.env, a.loja, "POST", "customers/batch", {
-            corpo: {
-              update: fatia.map((p) => ({ id: p.id, meta_data: [{ key: META_GRUPO, value: p.para }, { key: META_B2B, value: "yes" }] })),
-            },
-          });
-          for (const x of dados.update || []) if (x.error) recusados.push({ id: x.id, erro: x.error.message });
-        } catch (e) {
-          erroLote = e.message;
-        }
-      }
-
-      // Confere relendo os clientes alterados
-      const depoisPorId = {};
-      const ids = plano.map((p) => p.id);
-      for (let i = 0; i < ids.length; i += 100) {
-        const { dados } = await woo(c.env, a.loja, "GET", "customers", {
-          query: { include: ids.slice(i, i + 100), per_page: 100, role: "all", _fields: "id,first_name,last_name,email,meta_data" },
-        });
-        for (const x of dados.map(resumoCliente)) depoisPorId[x.id] = x.grupo;
-      }
-      const falhas = plano.filter((p) => depoisPorId[p.id] !== p.para).map((p) => ({ id: p.id, nome: p.nome, grupo_agora: nomeGrupo(depoisPorId[p.id], nomes) }));
+      const g = await gravarGrupos(c.env, a.loja, plano);
+      const erroLote = g.erro;
+      const recusados = g.recusados;
+      const depoisPorId = g.depois;
+      const falhas = g.falhas.map((p) => ({ id: p.id, nome: p.nome, grupo_agora: nomeGrupo(depoisPorId[p.id], nomes) }));
       return {
         dados: {
           aplicado: true,
@@ -1570,6 +1587,116 @@ const FERRAMENTAS_CLIENTES = [
           antes: Object.fromEntries(plano.map((p) => [p.id, p.de])),
           depois: Object.fromEntries(plano.map((p) => [p.id, depoisPorId[p.id] ?? null])),
           detalhe: erroLote || (recusados.length ? JSON.stringify(recusados).slice(0, 1500) : null),
+        },
+      };
+    },
+  },
+
+  {
+    nome: "mover_clientes",
+    titulo: "Mover clientes de grupo pelo ID",
+    tipo: "escrita",
+    papel: "editor",
+    destrutiva: true,
+    descricao:
+      "Move clientes específicos, pelo ID, para um grupo do B2BKing (ex.: corrigir a turma de um aluno, separar " +
+      "formandos). Use 'sem grupo' como destino para tirar o cliente de qualquer grupo. Os IDs vêm de buscar_clientes. " +
+      "Duas etapas obrigatórias, como na virada: 1) aplicar=false gera o plano (cliente, grupo atual, grupo novo) e o " +
+      "codigo_confirmacao; 2) mostre o plano ao usuário e, só com confirmação explícita, chame de novo com os mesmos " +
+      "'movimentos', aplicar=true e o código. IDs inexistentes e clientes que já estão no destino ficam fora do plano. " +
+      "O grupo de destino precisa estar nomeado (nomear_grupos). Depois de aplicar, peça para conferir um cliente no " +
+      "site: o B2BKing recomenda limpar o cache dele depois de alterações feitas fora do painel.",
+    entrada: {
+      type: "object",
+      properties: {
+        loja: P_LOJA,
+        movimentos: {
+          type: "array",
+          minItems: 1,
+          maxItems: 200,
+          items: {
+            type: "object",
+            properties: {
+              cliente_id: { type: "integer", description: "ID do cliente na loja" },
+              para: { type: "string", description: "Nome ou número do grupo novo, ou 'sem grupo'" },
+            },
+            required: ["cliente_id", "para"],
+          },
+        },
+        aplicar: { type: "boolean", description: "false = só simula (padrão). true = grava, exige codigo_confirmacao." },
+        codigo_confirmacao: { type: "string" },
+        motivo: P_MOTIVO,
+      },
+      required: ["loja", "movimentos", "motivo"],
+    },
+    async executar(a, c) {
+      const nomes = await nomesGrupos(c.env, a.loja);
+      const pedidos = [];
+      const vistos = new Set();
+      for (const m of a.movimentos || []) {
+        const id = Number(m.cliente_id);
+        if (!Number.isInteger(id) || id <= 0) falha(`ID de cliente inválido: ${m.cliente_id}`);
+        if (vistos.has(id)) falha(`O cliente ${id} aparece duas vezes.`);
+        vistos.add(id);
+        const semGrupo = norm(m.para) === "sem grupo";
+        const para = semGrupo ? null : resolverGrupo(m.para, nomes);
+        if (para && !nomes[para]) falha(`O grupo de destino #${para} não está nomeado. Confira o número no wp-admin e use nomear_grupos.`);
+        pedidos.push({ id, para });
+      }
+      if (!pedidos.length) falha("Informe ao menos um movimento.");
+
+      const atuais = await clientesPorId(c.env, a.loja, pedidos.map((p) => p.id));
+      const naoEncontrados = pedidos.filter((p) => !atuais[p.id]).map((p) => p.id);
+      const semMudanca = pedidos.filter((p) => atuais[p.id] && atuais[p.id].grupo === p.para).map((p) => ({ id: p.id, nome: atuais[p.id].nome, grupo: nomeGrupo(p.para, nomes) }));
+      const plano = pedidos
+        .filter((p) => atuais[p.id] && atuais[p.id].grupo !== p.para)
+        .map((p) => ({ id: p.id, nome: atuais[p.id].nome, de: atuais[p.id].grupo, para: p.para }));
+      const linhas = plano.map((p) => ({ id: p.id, nome: p.nome, de: nomeGrupo(p.de, nomes), para: nomeGrupo(p.para, nomes) }));
+      const codigo = (await sha256(JSON.stringify(["mover", a.loja, plano.map((p) => [p.id, p.de, p.para])]))).slice(0, 8);
+      const alvo = `${plano.length} clientes (${linhas.slice(0, 20).map((l) => `#${l.id} ${l.de}->${l.para}`).join("; ")}${linhas.length > 20 ? "; ..." : ""})`;
+
+      if (!a.aplicar) {
+        return {
+          dados: {
+            simulacao: true,
+            loja: a.loja,
+            total_alterar: plano.length,
+            plano: linhas,
+            sem_mudanca: semMudanca,
+            nao_encontrados: naoEncontrados,
+            codigo_confirmacao: plano.length ? codigo : null,
+            proximo_passo: plano.length
+              ? "Mostre o plano ao usuário. Só com confirmação explícita, chame de novo com os mesmos 'movimentos', aplicar=true e este codigo_confirmacao."
+              : "Nada a alterar.",
+          },
+          log: { resultado: "simulacao", alvo },
+        };
+      }
+
+      if (!plano.length) falha("Nada a alterar com esses movimentos.");
+      if (a.codigo_confirmacao !== codigo) {
+        falha("Os grupos mudaram desde a simulação ou o código não confere. Rode a simulação de novo e confirme com o usuário.");
+      }
+      const g = await gravarGrupos(c.env, a.loja, plano);
+      return {
+        dados: {
+          aplicado: true,
+          loja: a.loja,
+          movidos: plano.length - g.falhas.length,
+          falhas: g.falhas.map((p) => ({ id: p.id, nome: p.nome, grupo_agora: nomeGrupo(g.depois[p.id], nomes) })),
+          recusados: g.recusados,
+          erro: g.erro,
+          nao_encontrados: naoEncontrados,
+          conferir:
+            "Abra no wp-admin um cliente movido e confira o grupo; no site, confira se regras e preços do grupo novo " +
+            "aparecem para ele. O B2BKing recomenda limpar o cache dele depois de alterações feitas fora do painel.",
+        },
+        log: {
+          resultado: g.erro || g.falhas.length ? "parcial" : "ok",
+          alvo,
+          antes: Object.fromEntries(plano.map((p) => [p.id, p.de])),
+          depois: g.depois,
+          detalhe: g.erro || (g.recusados.length ? JSON.stringify(g.recusados).slice(0, 1500) : null),
         },
       };
     },
@@ -2208,7 +2335,8 @@ const AREAS = {
         ],
         [
           "Clientes (B2BKing): grupos_clientes mostra as turmas e quantos clientes há em cada; a virada de ano é com " +
-            "virada_grupos, sempre simulando antes e aplicando só com confirmação explícita, como nos preços.",
+            "virada_grupos e a mudança de clientes específicos pelo ID é com mover_clientes, sempre simulando antes e " +
+            "aplicando só com confirmação explícita, como nos preços.",
           "editor",
         ],
       ].filter(([, papel]) => podeUsar(u, papel));
